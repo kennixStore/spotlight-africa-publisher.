@@ -12,14 +12,25 @@ function json(data: Record<string, unknown>, status = 200, session?: BloggerSess
 async function googleJson(url: string, token: string, init?: RequestInit) {
   const response = await fetch(url, {
     ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers || {}),
-    },
+    headers: { Authorization: `Bearer ${token}`, ...(init?.headers || {}) },
     cache: "no-store",
   });
   const data = await response.json().catch(() => ({}));
   return { response, data };
+}
+
+type Article = { title: string; content: string; labels: string[] };
+
+function parseArticle(value: unknown): Article | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const item = value as Record<string, unknown>;
+  const title = typeof item.title === "string" ? item.title.trim() : "";
+  const content = typeof item.content === "string" ? item.content.trim() : "";
+  if (!title || !content) return null;
+  const labels = Array.isArray(item.labels)
+    ? item.labels.filter((label): label is string => typeof label === "string").map(label => label.trim()).filter(Boolean)
+    : [];
+  return { title, content, labels };
 }
 
 export async function POST(request: NextRequest) {
@@ -58,21 +69,35 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  let body: { title?: unknown; content?: unknown; labels?: unknown; draft?: unknown };
+  let body: Record<string, unknown>;
   try {
-    body = await request.json();
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return json({ error: "The article data must be a JSON object." }, 400, refreshedSession);
+    }
+    body = parsed as Record<string, unknown>;
   } catch {
     return json({ error: "The article data was not valid JSON." }, 400, refreshedSession);
   }
 
-  const title = typeof body.title === "string" ? body.title.trim() : "";
-  const content = typeof body.content === "string" ? body.content.trim() : "";
-  const labels = Array.isArray(body.labels)
-    ? body.labels.filter((label): label is string => typeof label === "string").map(label => label.trim()).filter(Boolean)
-    : [];
   const draft = body.draft === true;
+  const isBatch = Array.isArray(body.articles);
+  let articles: Article[];
 
-  if (!title || !content) return json({ error: "Please provide both an article title and content." }, 400, refreshedSession);
+  if (isBatch) {
+    const raw = body.articles as unknown[];
+    if (raw.length < 1 || raw.length > 10) {
+      return json({ error: "Bulk publishing accepts between 1 and 10 articles per request." }, 400, refreshedSession);
+    }
+    articles = raw.map(parseArticle).filter((item): item is Article => item !== null);
+    if (articles.length !== raw.length) {
+      return json({ error: "Every article must contain a non-empty title and content. Each article may also include a labels array." }, 400, refreshedSession);
+    }
+  } else {
+    const article = parseArticle(body);
+    if (!article) return json({ error: "Please provide both an article title and content." }, 400, refreshedSession);
+    articles = [article];
+  }
 
   const blogUrl = process.env.BLOGGER_BLOG_URL;
   if (!blogUrl) return json({ error: "BLOGGER_BLOG_URL is not configured in Vercel." }, 500, refreshedSession);
@@ -86,33 +111,37 @@ export async function POST(request: NextRequest) {
       return json({ error: message }, blogLookup.response.status || 502, refreshedSession);
     }
 
-    const insertUrl = new URL(
-      `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(String(blogLookup.data.id))}/posts/`
-    );
-    if (draft) insertUrl.searchParams.set("isDraft", "true");
-
-    const post = await googleJson(insertUrl.toString(), session.access_token, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        kind: "blogger#post",
-        title,
-        content,
-        labels,
-      }),
-    });
-
-    if (!post.response.ok) {
-      const message = post.data?.error?.message || "Blogger could not save the article.";
-      return json({ error: message }, post.response.status || 502, refreshedSession);
+    const blogId = encodeURIComponent(String(blogLookup.data.id));
+    const results: Array<Record<string, unknown>> = [];
+    for (const article of articles) {
+      try {
+        const insertUrl = new URL(`https://www.googleapis.com/blogger/v3/blogs/${blogId}/posts/`);
+        if (draft) insertUrl.searchParams.set("isDraft", "true");
+        const post = await googleJson(insertUrl.toString(), session.access_token, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "blogger#post", title: article.title, content: article.content, labels: article.labels }),
+        });
+        if (!post.response.ok) {
+          results.push({ title: article.title, ok: false, error: post.data?.error?.message || "Blogger could not save this article." });
+        } else {
+          results.push({ title: article.title, ok: true, id: post.data.id || null, url: post.data.url || null });
+        }
+      } catch {
+        results.push({ title: article.title, ok: false, error: "Could not reach Blogger while saving this article." });
+      }
     }
 
+    const succeeded = results.filter(item => item.ok === true).length;
+    const failed = results.length - succeeded;
     return json({
-      ok: true,
+      ok: failed === 0,
       draft,
-      message: draft ? "Article saved as a Blogger draft." : "Article published successfully.",
-      url: post.data.url || null,
-      id: post.data.id || null,
+      total: results.length,
+      succeeded,
+      failed,
+      message: draft ? `${succeeded} of ${results.length} articles saved as drafts.` : `${succeeded} of ${results.length} articles published.`,
+      results,
     }, 200, refreshedSession);
   } catch {
     return json({ error: "Could not reach the Blogger API. Please try again." }, 502, refreshedSession);
